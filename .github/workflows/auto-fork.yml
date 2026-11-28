@@ -1,0 +1,42 @@
+name: Auto Fork New Repositories
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-fork-new-repositories
+  cancel-in-progress: false
+
+jobs:
+  auto-fork:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Detect and fork new public repositories
+        env:
+          FORK_TOKEN: ${{ secrets.FORK_TOKEN }}
+          SOURCE_OWNER: moxuan1121
+        run: python scripts/auto_fork.py
+
+      - name: Save tracking state
+        run: |
+          if [[ -n "$(git status --porcelain data/state.json)" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/state.json
+            git commit -m "chore: update auto-fork tracking state"
+            git push
+          fi
