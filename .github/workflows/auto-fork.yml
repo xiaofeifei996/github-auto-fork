@@ -2,7 +2,7 @@ name: Auto Fork New Repositories
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "* * * * *"
   workflow_dispatch:
 
 permissions:
