@@ -29,6 +29,7 @@ jobs:
         env:
           FORK_TOKEN: ${{ secrets.FORK_TOKEN }}
           SOURCE_OWNER: moxuan1121
+          TARGET_OWNER: xiaofeifei996
         run: python scripts/auto_fork.py
 
       - name: Save tracking state
