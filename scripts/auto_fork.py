@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fork only public, non-fork repositories created by SOURCE_OWNER after setup."""
+"""Fork only public, non-fork repositories created after the first-run baseline."""
 
 import json
 import os
@@ -11,7 +11,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 API = "https://api.github.com"
-OWNER = os.environ.get("SOURCE_OWNER", "moxuan1121")
+SOURCE_OWNER = os.environ.get("SOURCE_OWNER", "moxuan1121")
+TARGET_OWNER = os.environ.get("TARGET_OWNER", "xiaofeifei996")
 TOKEN = os.environ.get("FORK_TOKEN", "").strip()
 STATE_PATH = Path("data/state.json")
 HEADERS = {
@@ -39,14 +40,18 @@ def api_request(url, method="GET", payload=None, authenticated=True):
             raw = response.read().decode("utf-8")
             return response.status, json.loads(raw) if raw else {}
     except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        raw = exc.read().decode("utf-8", errors="replace")
         try:
-            details = json.loads(body)
+            details = json.loads(raw)
         except json.JSONDecodeError:
-            details = {"message": body}
+            details = {"message": raw}
         return exc.code, details
     except URLError as exc:
-        raise RuntimeError(f"Network error: {exc}") from exc
+        raise RuntimeError(f"GitHub API network error: {exc}") from exc
+
+
+def parse_time(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def list_source_repositories():
@@ -54,19 +59,27 @@ def list_source_repositories():
     page = 1
     while True:
         url = (
-            f"{API}/users/{OWNER}/repos"
+            f"{API}/users/{SOURCE_OWNER}/repos"
             f"?type=owner&sort=created&direction=desc&per_page=100&page={page}"
         )
         status, result = api_request(url, authenticated=False)
         if status != 200:
-            raise RuntimeError(f"Cannot list {OWNER}'s repositories: HTTP {status}: {result}")
+            raise RuntimeError(
+                f"Cannot list {SOURCE_OWNER}'s repositories: HTTP {status}: {result}"
+            )
         if not result:
             break
         repos.extend(result)
         if len(result) < 100:
             break
         page += 1
-    return repos
+    return [
+        repo for repo in repos
+        if repo.get("owner", {}).get("login", "").lower() == SOURCE_OWNER.lower()
+        and repo.get("visibility", "public") == "public"
+        and not repo.get("private", False)
+        and not repo.get("fork", False)
+    ]
 
 
 def save_state(state):
@@ -77,109 +90,112 @@ def save_state(state):
     )
 
 
+def get_target_login():
+    status, user = api_request(f"{API}/user")
+    if status != 200:
+        raise RuntimeError(f"Cannot identify token owner: HTTP {status}: {user}")
+    actual = user.get("login", "")
+    if actual.lower() != TARGET_OWNER.lower():
+        raise RuntimeError(
+            f"FORK_TOKEN belongs to @{actual}, but TARGET_OWNER is @{TARGET_OWNER}. "
+            "Refusing to fork into the wrong account."
+        )
+    return actual
+
+
+def fork_one(repo, target_login):
+    full_name = repo["full_name"]
+    endpoint = f"{API}/repos/{repo['owner']['login']}/{repo['name']}/forks"
+    status, result = api_request(endpoint, method="POST", payload={})
+    if status == 202:
+        print(f"Fork request accepted: {full_name}")
+        return True
+
+    if status == 422:
+        # GitHub may return 422 when the fork already exists. Confirm it rather
+        # than silently treating every validation error as success.
+        check_status, target_repo = api_request(
+            f"{API}/repos/{target_login}/{repo['name']}"
+        )
+        if check_status == 200 and target_repo.get("fork", False):
+            print(f"Already forked; skipping: {full_name}")
+            return True
+
+    print(f"Fork not completed for {full_name} (HTTP {status}): {result}")
+    return False
+
+
 def main():
+    # Capture the baseline time before listing. A repository created while the
+    # initial snapshot is being read will therefore still qualify as new.
+    baseline_time = datetime.now(timezone.utc).isoformat()
     repos = list_source_repositories()
-    eligible = [
-        repo for repo in repos
-        if repo.get("owner", {}).get("login", "").lower() == OWNER.lower()
-        and repo.get("visibility", "public") == "public"
-        and not repo.get("private", False)
-        and not repo.get("fork", False)
-    ]
 
     if not STATE_PATH.exists():
         state = {
-            "source_owner": OWNER,
-            "initialized_at": datetime.now(timezone.utc).isoformat(),
-            "seen_repo_ids": sorted(str(repo["id"]) for repo in eligible),
+            "source_owner": SOURCE_OWNER,
+            "target_owner": TARGET_OWNER,
+            "initialized_at": baseline_time,
+            "seen_repo_ids": sorted(str(repo["id"]) for repo in repos),
             "forked_repo_ids": [],
+            "pending_ids": [],
         }
         save_state(state)
         print(
-            f"Baseline initialized: recorded {len(eligible)} existing public "
-            f"non-fork repositories from {OWNER}. No repositories were forked."
+            f"Baseline initialized: recorded {len(repos)} existing public, "
+            f"non-fork repositories from @{SOURCE_OWNER}. Nothing was forked."
         )
         return 0
 
     state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    if state.get("source_owner", "").lower() != OWNER.lower():
-        raise RuntimeError("State file belongs to a different SOURCE_OWNER; refusing to continue.")
+    if state.get("source_owner", "").lower() != SOURCE_OWNER.lower():
+        raise RuntimeError("State file belongs to a different SOURCE_OWNER.")
+    if state.get("target_owner", TARGET_OWNER).lower() != TARGET_OWNER.lower():
+        raise RuntimeError("State file belongs to a different TARGET_OWNER.")
 
-    seen = set(str(item) for item in state.get("seen_repo_ids", []))
-    forked = set(str(item) for item in state.get("forked_repo_ids", []))
+    target_login = get_target_login()
+    seen = set(str(value) for value in state.get("seen_repo_ids", []))
+    forked = set(str(value) for value in state.get("forked_repo_ids", []))
+    pending = set(str(value) for value in state.get("pending_ids", []))
+    initialized_at = parse_time(state["initialized_at"])
+
+    current_by_id = {str(repo["id"]): repo for repo in repos}
     new_repos = [
-        repo for repo in eligible
+        repo for repo in repos
         if str(repo["id"]) not in seen
-        and repo.get("created_at", "") > state.get("initialized_at", "")
+        and parse_time(repo["created_at"]) > initialized_at
     ]
-    new_repos.sort(key=lambda item: item.get("created_at", ""))
+    new_repos.sort(key=lambda repo: repo["created_at"])
 
-    if not new_repos:
-        print("No newly created public repositories found.")
-    else:
-        print(f"Found {len(new_repos)} new public non-fork repository/repositories.")
-
+    # Retry earlier failures as well as newly discovered repositories.
+    candidates = {}
+    for repo_id in pending:
+        if repo_id in current_by_id and repo_id not in forked:
+            candidates[repo_id] = current_by_id[repo_id]
     for repo in new_repos:
         repo_id = str(repo["id"])
-        full_name = repo["full_name"]
-        endpoint = f"{API}/repos/{repo['owner']['login']}/{repo['name']}/forks"
-        status, result = api_request(endpoint, method="POST", payload={})
-        if status == 202:
-            forked.add(repo_id)
-            print(f"Fork request accepted: {full_name} -> {result.get('html_url', 'your account')}")
-        elif status == 422:
-            # A fork with this repository may already exist, or GitHub may be
-            # temporarily rejecting the request. Confirm before marking complete.
-            target_status, target = api_request(
-                f"{API}/repos/{os.environ.get('GITHUB_ACTOR', '')}/{repo['name']}"
-            )
-            if target_status == 200 and target.get("fork", False):
-                forked.add(repo_id)
-                print(f"Already forked; skipping: {full_name}")
-            else:
-                print(f"Fork rejected (HTTP 422), will retry next run: {full_name}: {result}")
-        else:
-            print(f"Fork failed (HTTP {status}), will retry next run: {full_name}: {result}")
+        if repo_id not in forked:
+            candidates[repo_id] = repo
 
-        # Remember every repository we've inspected so it isn't treated as new
-        # forever. Failed fork attempts remain eligible for retry via pending_ids.
+    if not candidates:
+        print("No new repositories or pending fork requests.")
+    else:
+        print(f"Processing {len(candidates)} new/pending repository(s).")
+
+    for repo_id, repo in sorted(
+        candidates.items(), key=lambda item: item[1].get("created_at", "")
+    ):
+        if fork_one(repo, target_login):
+            forked.add(repo_id)
+            pending.discard(repo_id)
+        else:
+            pending.add(repo_id)
         time.sleep(1)
 
-    pending = set(str(item) for item in state.get("pending_ids", []))
-    pending.update(
-        str(repo["id"]) for repo in new_repos
-        if str(repo["id"]) not in forked
-    )
-    # Retry previously pending repositories that are still public and eligible.
-    current_by_id = {str(repo["id"]): repo for repo in eligible}
-    for repo_id in sorted(pending - {str(repo["id"]) for repo in new_repos}):
-        repo = current_by_id.get(repo_id)
-        if not repo or repo_id in forked:
-            continue
-        endpoint = f"{API}/repos/{repo['owner']['login']}/{repo['name']}/forks"
-        status, result = api_request(endpoint, method="POST", payload={})
-        if status == 202:
-            forked.add(repo_id)
-            print(f"Retry accepted: {repo['full_name']}")
-        elif status == 422:
-            target_status, target = api_request(
-                f"{API}/repos/{os.environ.get('GITHUB_ACTOR', '')}/{repo['name']}"
-            )
-            if target_status == 200 and target.get("fork", False):
-                forked.add(repo_id)
-                print(f"Retry found existing fork: {repo['full_name']}")
-            else:
-                print(f"Retry still rejected for {repo['full_name']}: {result}")
-        else:
-            print(f"Retry failed for {repo['full_name']} (HTTP {status}): {result}")
-        time.sleep(1)
-
-    # Add all currently visible source IDs to the seen set. Pending IDs preserve
-    # retry attempts without causing old repositories to be forked at startup.
-    seen.update(str(repo["id"]) for repo in eligible)
+    seen.update(str(repo["id"]) for repo in repos)
     state["seen_repo_ids"] = sorted(seen)
     state["forked_repo_ids"] = sorted(forked)
-    state["pending_ids"] = sorted(pending - forked)
+    state["pending_ids"] = sorted(pending)
     state["last_checked_at"] = datetime.now(timezone.utc).isoformat()
     save_state(state)
     return 0
@@ -188,6 +204,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    except Exception as error:
+        print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)
