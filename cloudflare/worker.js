@@ -6,7 +6,7 @@
  *   Secret GITHUB_TOKEN: fine-grained PAT for xiaofeifei996
  *   KV namespace binding STATE
  *
- * Cron trigger: */* * * * *  (every minute)
+ * Cron trigger: * * * * *  (every minute)
  */
 
 const API = "https://api.github.com";
